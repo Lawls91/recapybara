@@ -449,6 +449,14 @@ fn refresh_calendar_now(app: &AppHandle, scheduled: bool) {
         return;
     }
     let state = app.state::<AppState>();
+    // One refresh and its catch-up at a time, through its folders and its mark: one asked for meanwhile does nothing,
+    // as one asked for during a refresh always has.
+    static CYCLE: Mutex<()> = Mutex::new(());
+    let _one = match CYCLE.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return,
+    };
     let (runs, home) = (state.data_dir.join("runs"), state.home.clone());
     let run = |r: &claude::ClaudeRun| claude::run(&claude::program(), &runs, &home, r);
     let changed = || {
@@ -460,7 +468,36 @@ fn refresh_calendar_now(app: &AppHandle, scheduled: bool) {
     } else {
         state.calendar.refresh(now, run, changed);
     }
+    if let Some(b) = state.calendar.take_backfill() {
+        catch_up(app, b, |r| run(&claude::ClaudeRun { kind: "backfill", ..r.clone() }));
+        changed();
+    }
+    if let Some(why) = state.calendar.take_alert() {
+        let click_app = app.clone();
+        platform::toast(calendar::ALERT_TITLE, &why, move || {
+            let handle = click_app.clone();
+            let _ = click_app.run_on_main_thread(move || show_main(&handle));
+        });
+    }
     find_adhoc_calls(app);
+}
+
+/// A good refresh's catch-up over the gap before it (calendar::Backfill): one search per day, then a folder for each
+/// meeting that ended in it, made before the gap counts as seen, so a later refresh or a restart can't lose one. Its
+/// deleted meetings stay deleted. With the library unreadable, nothing is made or marked seen: the next good refresh
+/// catches up again.
+fn catch_up(app: &AppHandle, b: calendar::Backfill, run: impl Fn(&claude::ClaudeRun) -> std::io::Result<claude::Output> + Sync) {
+    let state = app.state::<AppState>();
+    let found = calendar::search(b.from, b.to, run);
+    let Ok(lib) = library_path(app) else { return };
+    let excluded = state.settings.lock().unwrap().excluded();
+    let outcome = found.map(|(events, unreadable)| {
+        let events: Vec<_> = events.into_iter().filter(|e| !state.calendar.deleted(&e.id)).collect();
+        unreadable + fetch::make_folders(&lib, &events, &excluded, chrono::Utc::now(), |id| {
+            let _ = app.emit("meeting-changed", id);
+        })
+    });
+    state.calendar.backfilled(b, outcome);
 }
 
 /// After a refresh that listed the chats: each transcribed call in a meeting chat that no meeting owns gets an
@@ -1056,6 +1093,7 @@ pub fn run() {
             let _ = std::fs::remove_file(&result);
             let calendar = calendar::Calendar::default();
             calendar.load_deleted(data_dir.join("deleted-events.json"));
+            calendar.load_seen(data_dir.join(calendar::SEEN_FILE));
             app.manage(AppState { data_dir, home, skill_home, settings: Mutex::new(s), logon_item: Mutex::new(None), update_item: Mutex::new(None), pending_open: Mutex::new(None), calendar, chats: chat::Chats::default(), teams: fetch::TeamsImport::default(), dev: dev.is_some(), first_run: Mutex::new(first), proposed_library, update: Default::default(), restart: AtomicBool::new(false), last_check: Mutex::new(None), update_failed });
             #[cfg(target_os = "macos")]
             {

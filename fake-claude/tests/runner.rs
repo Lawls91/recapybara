@@ -81,6 +81,35 @@ fn run_is_isolated_and_cleans_its_project_folder() {
     assert!(!log.contains("SYNTHETIC REPLY") && !log.contains("on stdin") && !log.contains("outlook_calendar_search"), "{log}");
     let failed: Value = serde_json::from_str(fs::read_to_string(temp_dir("runnerlog2").join("data").join("runs.jsonl")).unwrap().trim()).unwrap();
     assert_eq!((failed["kind"].as_str(), failed["duration_ms"].is_null()), (Some("refresh"), true), "a failed run gets its line too");
+    assert!(line.get("error").is_none(), "a good run has no error");
+    assert!(failed["error"].as_str().is_some_and(|e| e.starts_with("claude exited with")), "and why it failed: {failed}");
+    fs::remove_dir_all(&dir).unwrap();
+
+    // Signed out, as Claude Code 2.1.336 answers with no credentials (seen by hand): it fails as signed out, its
+    // card and status line say how to sign in, and the run log keeps Claude Code's words.
+    let signed_out = r#"{"exitCode":1,"result":{"type":"result","subtype":"success","is_error":true,"num_turns":1,"total_cost_usd":0,
+        "api_error":"no_credential","api_error_status":null,"result":"Not logged in · Please run /login"}}"#;
+    let (dir, out) = run_case("runnersignedout", signed_out, &[]);
+    let e = out.unwrap_err();
+    assert!(claude::is_signed_out(&e), "{e}");
+    assert_eq!(claude::failure(&e, "Try again"), format!("{}, then Try again.", claude::SIGNED_OUT));
+    let line: Value = serde_json::from_str(fs::read_to_string(dir.join("data").join("runs.jsonl")).unwrap().trim()).unwrap();
+    assert_eq!((line["is_error"].as_bool(), line["error"].as_str()), (Some(true), Some("Not logged in · Please run /login")));
+    fs::remove_dir_all(&dir).unwrap();
+    // ponytail: an expired sign-in is assumed to answer 401 (not yet seen by hand); the run log's error will show it.
+    let expired = r#"{"exitCode":1,"result":{"is_error":true,"api_error_status":401,"result":"OAuth token has expired."}}"#;
+    let (dir, out) = run_case("runnerexpired", expired, &[]);
+    assert!(claude::is_signed_out(&out.unwrap_err()));
+    fs::remove_dir_all(&dir).unwrap();
+    // The markers alone count, with no text and even exit 0.
+    let (dir, out) = run_case("runnerbare", r#"{"result":{"is_error":true,"api_error_status":401}}"#, &[]);
+    assert!(claude::is_signed_out(&out.unwrap_err()));
+    fs::remove_dir_all(&dir).unwrap();
+    // Any other error result is a plain failure, its words kept; a spawn refused for access is never "signed out".
+    let (dir, out) = run_case("runnerother", r#"{"exitCode":1,"result":{"is_error":true,"result":"API Error: 529 Overloaded"}}"#, &[]);
+    let e = out.unwrap_err();
+    assert!(!claude::is_signed_out(&e) && e.to_string().ends_with("API Error: 529 Overloaded"), "{e}");
+    assert!(!claude::is_signed_out(&std::io::ErrorKind::PermissionDenied.into()));
     fs::remove_dir_all(&dir).unwrap();
 
     // A failing run is an error, and still cleans up.
