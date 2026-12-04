@@ -401,10 +401,11 @@ pub struct Backfill {
 }
 
 /// The gap a good refresh at `now` leaves after the last one that missed nothing (`seen`), if more than its own
-/// 2 hours look back: from `seen`, at most `BACKFILL` ago, to where its own window starts.
+/// 2 hours look back: from that one's own window start (2 hours before it: a meeting it found ended may have had no
+/// folder yet when the app stopped), at most `BACKFILL` ago, to where this one's window starts.
 pub fn gap(seen: Option<DateTime<Utc>>, now: DateTime<Utc>) -> Option<Backfill> {
     let to = now - LOOK_BACK;
-    seen.filter(|s| *s < to).map(|s| Backfill { from: s.max(now - BACKFILL), to, refreshed: now })
+    seen.filter(|s| *s < to).map(|s| Backfill { from: (s - LOOK_BACK).max(now - BACKFILL), to, refreshed: now })
 }
 
 /// A deleted meeting's event, kept for good: Import from Teams can search any past range.
@@ -936,7 +937,7 @@ mod tests {
         assert_eq!(gap(Some(now() - Duration::minutes(30)), now()), None);
         assert_eq!(gap(Some(now() - LOOK_BACK), now()), None, "the look back reaches it");
         let b = gap(Some(now() - Duration::hours(5)), now()).unwrap();
-        assert_eq!((b.from, b.to), (now() - Duration::hours(5), now() - LOOK_BACK));
+        assert_eq!((b.from, b.to), (now() - Duration::hours(7), now() - LOOK_BACK), "from the last one's own window start");
         let b = gap(Some(now() - Duration::days(20)), now()).unwrap();
         assert_eq!((b.from, b.to), (now() - BACKFILL, now() - LOOK_BACK), "a long absence catches up its last 7 days");
     }
@@ -961,7 +962,7 @@ mod tests {
         assert_eq!(cal.take_backfill(), None);
         cal.refresh(back, good(all_teams()), || {});
         let b = cal.take_backfill().expect("the gap since the last good refresh before the restart");
-        assert_eq!((b.from, b.to), (later, back - LOOK_BACK));
+        assert_eq!((b.from, b.to), (later - LOOK_BACK, back - LOOK_BACK));
         assert_eq!(cal.take_backfill(), None, "taken once");
 
         // Not seen until the catch-up has made its folders (fetch::make_folders): a restart now catches up again.

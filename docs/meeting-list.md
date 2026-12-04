@@ -92,8 +92,8 @@ The schedule survives a restart. If a meeting ended while the app couldn't watch
 or Claude Code was signed out), it catches up:
 
 - a meeting the calendar already had gets its attempt as soon as the app is back;
-- after more than 2 hours without a good refresh, the next good one also searches the calendar back to the last good
-  one (at most 7 days), and each meeting that ended in between gets an attempt;
+- after more than 2 hours without a good refresh, the next good one also searches the calendar back to 2 hours before
+  the last good one (at most 7 days), and each meeting that ended in between gets an attempt;
 - a meeting that ended less than 2 hours ago then keeps the rest of its schedule; an older one gets that one attempt.
 
 If that catch-up search fails, or can't read some of the events it finds, the status line and a notification name

@@ -471,12 +471,16 @@ pub fn run(program: &OsString, runs_dir: &Path, home: &Path, run: &ClaudeRun) ->
     let r: Value = serde_json::from_str(stdout.trim()).unwrap_or_default();
     let failed = match &result {
         Err(e) => Err(io::Error::new(e.kind(), format!("run {}: {e}", program.to_string_lossy()))),
-        Ok(out) => match refusal(&r, &out.stderr) {
-            Some(why) if signed_out(&r) => Err(io::Error::other(SignedOut(why))),
-            Some(why) if !out.status.success() => Err(io::Error::other(format!("claude exited with {}: {why}", out.status))),
-            None if !out.status.success() => Err(io::Error::other(format!("claude exited with {}", out.status))),
-            _ => Ok(()),
-        },
+        Ok(out) => {
+            let why = refusal(&r, &out.stderr);
+            if signed_out(&r) {
+                Err(io::Error::other(SignedOut(why.unwrap_or_else(|| format!("{} {}", r["api_error"], r["api_error_status"])))))
+            } else if !out.status.success() {
+                Err(io::Error::other(why.map_or_else(|| format!("claude exited with {}", out.status), |w| format!("claude exited with {}: {w}", out.status))))
+            } else {
+                Ok(())
+            }
+        }
     };
     let why = match &failed {
         Err(e) => Some(e.to_string()),

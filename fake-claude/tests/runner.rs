@@ -101,6 +101,10 @@ fn run_is_isolated_and_cleans_its_project_folder() {
     let (dir, out) = run_case("runnerexpired", expired, &[]);
     assert!(claude::is_signed_out(&out.unwrap_err()));
     fs::remove_dir_all(&dir).unwrap();
+    // The markers alone count, with no text and even exit 0.
+    let (dir, out) = run_case("runnerbare", r#"{"result":{"is_error":true,"api_error_status":401}}"#, &[]);
+    assert!(claude::is_signed_out(&out.unwrap_err()));
+    fs::remove_dir_all(&dir).unwrap();
     // Any other error result is a plain failure, its words kept; a spawn refused for access is never "signed out".
     let (dir, out) = run_case("runnerother", r#"{"exitCode":1,"result":{"is_error":true,"result":"API Error: 529 Overloaded"}}"#, &[]);
     let e = out.unwrap_err();
