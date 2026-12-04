@@ -631,23 +631,22 @@ pub fn tick(
 
 /// A folder ("awaiting transcript", due now) for each of `events` that has ended, has no folder yet and whose
 /// series isn't excluded (`skip`), each made under the event's claim; `made` gets each folder id. Returns how many
-/// couldn't be made. The fetch tick's first step, and a catch-up's (calendar::Backfill) before its gap counts as seen.
+/// still have none after: a create that failed, or one another fetch held (an import's create can fail too). The fetch
+/// tick's first step, and a catch-up's (calendar::Backfill) before its gap counts as seen.
 pub fn make_folders(lib: &Path, events: &[Event], skip: &[String], now: DateTime<Utc>, mut made: impl FnMut(&str)) -> usize {
     let known = |list: &[library::Listed], e: &Event| list.iter().any(|l| l.meeting.event_id.as_deref() == Some(e.id.as_str()));
     let before = library::list(lib);
-    let mut failed = 0;
-    for e in events.iter().filter(|e| e.end <= now && !skip.contains(&e.join_url) && !known(&before, e)) {
+    let due: Vec<&Event> = events.iter().filter(|e| e.end <= now && !skip.contains(&e.join_url) && !known(&before, e)).collect();
+    for e in &due {
         // Checked again once taken: an import may have given it a folder meanwhile.
         let Some(_one) = claim(lib, &e.id).filter(|_| !known(&library::list(lib), e)) else { continue };
         match library::create(lib, &folder_for(e, now)) {
             Ok(id) => made(&id),
-            Err(err) => {
-                eprintln!("fetch: no folder for {}: {err}", e.subject);
-                failed += 1;
-            }
+            Err(err) => eprintln!("fetch: no folder for {}: {err}", e.subject),
         }
     }
-    failed
+    let after = library::list(lib);
+    due.iter().filter(|e| !known(&after, e)).count()
 }
 
 /// Try again on a No transcript, Didn't happen, Not transcribed, Not reachable or Capture failed meeting: one attempt now, through the scheduler's own
@@ -1182,6 +1181,22 @@ mod tests {
         let states: Vec<(String, State)> = library::list(&lib).into_iter().map(|l| (l.meeting.subject, l.meeting.state)).collect();
         assert!(states.contains(&("Synthetic 1".into(), State::NotReachable)));
         assert!(states.contains(&("Synthetic 2".into(), State::AwaitingTranscript)));
+    }
+
+    #[test]
+    fn make_folders_counts_an_event_another_fetch_holds_until_its_folder_is_there() {
+        let lib = temp("makefolders");
+        let now = t("2026-11-05T14:00:00Z");
+        let e = event(1, now - Duration::hours(25), now - Duration::hours(24));
+        let held = claim(&lib, &e.id).unwrap(); // an import making it, whose create may still fail
+        assert_eq!(make_folders(&lib, std::slice::from_ref(&e), &[], now, |_| {}), 1, "left out, not lost silently");
+        assert!(library::list(&lib).is_empty());
+        drop(held);
+        let mut made = vec![];
+        assert_eq!(make_folders(&lib, std::slice::from_ref(&e), &[], now, |id| made.push(id.to_string())), 0);
+        assert_eq!(made.len(), 1);
+        assert_eq!(make_folders(&lib, &[e.clone()], &[], now, |_| panic!("made once")), 0, "already there");
+        assert_eq!(make_folders(&lib, &[event(2, now - Duration::hours(3), now - Duration::hours(2))], &["https://teams.example/j/2".into()], now, |_| {}), 0, "an excluded series isn't due");
     }
 
     #[test]

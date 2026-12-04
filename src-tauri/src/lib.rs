@@ -440,6 +440,14 @@ fn refresh_calendar_now(app: &AppHandle, scheduled: bool) {
         return;
     }
     let state = app.state::<AppState>();
+    // One refresh and its catch-up at a time, through its folders and its mark: one asked for meanwhile does nothing,
+    // as one asked for during a refresh always has.
+    static CYCLE: Mutex<()> = Mutex::new(());
+    let _one = match CYCLE.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return,
+    };
     let (runs, home) = (state.data_dir.join("runs"), state.home.clone());
     let run = |r: &claude::ClaudeRun| claude::run(&claude::program(), &runs, &home, r);
     let changed = || {

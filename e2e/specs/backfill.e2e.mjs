@@ -13,10 +13,11 @@ describe("catch-up after a gap", () => {
   it("the first good refresh after 3 days away searches the gap day by day and the missed meeting gets its attempt", async () => {
     scenario(calendar([missed, upcoming], ["https://teams.example/l/meetup-join/missed", "https://teams.example/l/meetup-join/upcoming"]));
     await refreshCalendar();
-    await browser.waitUntil(async () => (await meetingOf(missed))?.state && (await meetingOf(missed)).state !== "scheduled", { timeout: 30000 });
+    // The catch-up makes its folder at once; the scheduler's next fetch makes its one attempt.
+    await browser.waitUntil(async () => (await meetingOf(missed))?.attempts >= 1, { timeout: 60000 });
     const m = await meetingOf(missed);
     expect(m.attempts).toBe(1);
-    expect(fs.existsSync(root("library", m.id, "meeting.json"))).toBe(true);
+    expect(JSON.parse(fs.readFileSync(root("library", m.id, "meeting.json"), "utf8")).attempts).toBe(1);
     expect((await meetingOf(upcoming)).state).toBe("scheduled");
 
     const backfill = runLog().filter((r) => r.kind === "backfill");

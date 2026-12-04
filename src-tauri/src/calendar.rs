@@ -379,6 +379,10 @@ fn left_out(b: Backfill, n: usize) -> String {
 impl Inner {
     /// Nothing before `t` missed: kept in the file, best effort (a failure is logged; the next good refresh writes it).
     fn see(&mut self, t: DateTime<Utc>) {
+        // Never back: a slower catch-up landing after a newer refresh keeps the newer mark.
+        if self.seen.is_some_and(|s| s >= t) {
+            return;
+        }
         self.seen = Some(t);
         let Some(file) = &self.seen_file else { return };
         let written = fs::create_dir_all(file.parent().unwrap_or(file)).and_then(|()| crate::library::write_atomic(file, &serde_json::to_vec(&t)?));
@@ -994,6 +998,9 @@ mod tests {
         cal.refresh(now() + Duration::minutes(30), good(all_teams()), || {});
         assert_eq!(cal.take_backfill(), None, "the gap counts as seen: no search every refresh");
         assert_eq!(cal.status().failure, None);
+        // A slower catch-up landing after a newer refresh never moves the mark back.
+        cal.backfilled(Backfill { from: seen, to: seen, refreshed: seen }, Ok(0));
+        assert_eq!(gap(cal.0.lock().unwrap().seen, now() + Duration::minutes(60)), None);
     }
 
     #[test]
