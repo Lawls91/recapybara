@@ -451,6 +451,15 @@ fn refresh_calendar_now(app: &AppHandle, scheduled: bool) {
     } else {
         state.calendar.refresh(now, run, changed);
     }
+    if let Some(b) = state.calendar.take_backfill() {
+        let found = calendar::search(b.from, b.to, |r| run(&claude::ClaudeRun { kind: "backfill", ..r.clone() })).map(|(events, _)| events);
+        state.calendar.backfilled(b, found);
+        changed();
+    }
+    if let Some(why) = state.calendar.take_alert() {
+        let click_app = app.clone();
+        platform::toast(calendar::ALERT_TITLE, &why, move || show_main(&click_app));
+    }
     find_adhoc_calls(app);
 }
 
@@ -1047,6 +1056,7 @@ pub fn run() {
             let _ = std::fs::remove_file(&result);
             let calendar = calendar::Calendar::default();
             calendar.load_deleted(data_dir.join("deleted-events.json"));
+            calendar.load_seen(data_dir.join(calendar::SEEN_FILE));
             app.manage(AppState { data_dir, home, skill_home, settings: Mutex::new(s), logon_item: Mutex::new(None), update_item: Mutex::new(None), pending_open: Mutex::new(None), calendar, chats: chat::Chats::default(), teams: fetch::TeamsImport::default(), dev: dev.is_some(), first_run: Mutex::new(first), proposed_library, update: Default::default(), restart: AtomicBool::new(false), last_check: Mutex::new(None), update_failed });
             #[cfg(target_os = "macos")]
             {

@@ -18,8 +18,10 @@ pub const RUN_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// `claude --version` gets this long.
 pub const VERSION_TIMEOUT: Duration = Duration::from_secs(30);
 
+#[derive(Clone)]
 pub struct ClaudeRun {
-    /// What the run is for, as `runs.jsonl` names it: `refresh`, `search`, `read retry`, `fetch` or `summary`.
+    /// What the run is for, as `runs.jsonl` names it: `refresh`, `backfill`, `search`, `read retry`, `chat`, `fetch` or
+    /// `summary`.
     pub kind: &'static str,
     pub prompt: String,
     pub model: String,
@@ -355,14 +357,40 @@ pub fn sweep_captures(runs_dir: &Path) {
     }
 }
 
-/// A failed run said shortly, for a card: not found gets its fix, ending "then `then`."; anything else its first
-/// line (stderr's first line), clipped.
+/// A failed run said shortly, for a card: not found and not signed in get their fix, ending "then `then`.";
+/// anything else its first line (stderr's first line), clipped.
 pub fn failure(e: &io::Error, then: &str) -> String {
     if e.kind() == io::ErrorKind::NotFound {
         return format!("Claude Code not found. Install it or add it to PATH, then {then}.");
     }
+    if is_signed_out(e) {
+        return format!("{SIGNED_OUT}, then {then}.");
+    }
     first_line(&e.to_string())
 }
+
+/// A run refused for want of a sign-in (`signed_out`), carrying Claude Code's words.
+#[derive(Debug)]
+struct SignedOut(String);
+
+impl std::fmt::Display for SignedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for SignedOut {}
+
+/// Whether `e` is a run Claude Code refused for want of a sign-in.
+pub fn is_signed_out(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|x| x.is::<SignedOut>())
+}
+
+/// A run Claude Code refused for want of a sign-in (`signed_out`), and its fix. Claude Code in WSL keeps its own.
+#[cfg(windows)]
+pub const SIGNED_OUT: &str = "Claude Code isn't signed in on Windows (signing in under WSL doesn't count). Run claude in a terminal and type /login";
+#[cfg(not(windows))]
+pub const SIGNED_OUT: &str = "Claude Code isn't signed in. Run claude in Terminal and type /login";
 
 /// The first line of `s`, clipped: what a card shows of raw tool or stderr text.
 pub fn first_line(s: &str) -> String {
@@ -440,25 +468,45 @@ pub fn run(program: &OsString, runs_dir: &Path, home: &Path, run: &ClaudeRun) ->
     let captured = if run.capture.is_empty() { vec![] } else { take_captured(&capture_dir) };
     clean_projects(project_dirs(home, runs_dir, &captured));
     let stdout = result.as_ref().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
-    log_run(&runs_dir.parent().unwrap_or(runs_dir).join(RUNS_LOG), run, began.elapsed(), &stdout);
-    let out = result.map_err(|e| io::Error::new(e.kind(), format!("run {}: {e}", program.to_string_lossy())))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        let detail = if stderr.trim().is_empty() { String::new() } else { format!(": {}", stderr.trim()) };
-        return Err(io::Error::other(format!("claude exited with {}{detail}", out.status)));
-    }
-    Ok(Output { stdout, captured })
+    let r: Value = serde_json::from_str(stdout.trim()).unwrap_or_default();
+    let failed = match &result {
+        Err(e) => Err(io::Error::new(e.kind(), format!("run {}: {e}", program.to_string_lossy()))),
+        Ok(out) => match refusal(&r, &out.stderr) {
+            Some(why) if signed_out(&r) => Err(io::Error::other(SignedOut(why))),
+            Some(why) if !out.status.success() => Err(io::Error::other(format!("claude exited with {}: {why}", out.status))),
+            None if !out.status.success() => Err(io::Error::other(format!("claude exited with {}", out.status))),
+            _ => Ok(()),
+        },
+    };
+    let why = match &failed {
+        Err(e) => Some(e.to_string()),
+        Ok(()) => (r["is_error"] == true).then(|| refusal(&r, &[]).unwrap_or_default()),
+    };
+    log_run(&runs_dir.parent().unwrap_or(runs_dir).join(RUNS_LOG), run, began.elapsed(), &r, why.as_deref());
+    failed.map(|()| Output { stdout, captured })
+}
+
+/// Why a run failed, in Claude Code's words: an error result's text, else stderr. None when it gave neither.
+fn refusal(r: &Value, stderr: &[u8]) -> Option<String> {
+    let said = r["result"].as_str().filter(|_| r["is_error"] == true).map(str::trim).filter(|s| !s.is_empty());
+    said.map(Into::into).or_else(|| Some(String::from_utf8_lossy(stderr).trim().to_string()).filter(|s| !s.is_empty()))
+}
+
+/// Whether Claude Code refused the run for want of a sign-in: none at all (`no_credential`, "Not logged in · Please
+/// run /login", Claude Code 2.1.336), or one the API rejected (401, an expired token).
+fn signed_out(r: &Value) -> bool {
+    r["is_error"] == true && (r["api_error"] == "no_credential" || r["api_error_status"] == 401 || r["result"].as_str().is_some_and(|t| t.contains("/login")))
 }
 
 /// The run log in the app's data folder: one line per run.
 pub const RUNS_LOG: &str = "runs.jsonl";
 static LOG: Mutex<()> = Mutex::new(());
 
-/// Appends the run's metrics from its `--output-format json` result to `file`: never the prompt or any content.
-/// A run with no result (failed, stopped) still gets its line, its metrics null. Best effort: a failure is logged.
-fn log_run(file: &Path, run: &ClaudeRun, wall: Duration, stdout: &str) {
-    let r: Value = serde_json::from_str(stdout.trim()).unwrap_or_default();
-    let line = json!({
+/// Appends the run's metrics from its `--output-format json` result `r` to `file`: never the prompt or any content.
+/// A run with no result (failed, stopped) still gets its line, its metrics null. A failed one also gets `error`, why
+/// (`refusal`: Claude Code's error text or stderr, never a reply), clipped. Best effort: a failure is logged.
+fn log_run(file: &Path, run: &ClaudeRun, wall: Duration, r: &Value, error: Option<&str>) {
+    let mut line = json!({
         "at": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
         "kind": run.kind,
         "model": run.model,
@@ -470,6 +518,9 @@ fn log_run(file: &Path, run: &ClaudeRun, wall: Duration, stdout: &str) {
         "total_cost_usd": r["total_cost_usd"],
         "is_error": r["is_error"],
     });
+    if let Some(e) = error {
+        line["error"] = json!(clip(e));
+    }
     let _one = LOG.lock().unwrap_or_else(|e| e.into_inner());
     let written = fs::OpenOptions::new().create(true).append(true).open(file).and_then(|mut f| writeln!(f, "{line}"));
     if let Err(e) = written {

@@ -1,10 +1,16 @@
 import { $, $$, browser, expect } from "@wdio/globals";
-import { calendar, claudeRecords, event, hourFromNow, hhmm, invoke, M365, refreshCalendar, scenario } from "../helpers.mjs";
+import fs from "node:fs";
+import { calendar, claudeRecords, event, hourFromNow, hhmm, invoke, M365, refreshCalendar, root, scenario } from "../helpers.mjs";
 
 // The calendar refresh. Synthetic events in the connector's shape:
 // the search answers concatenated event objects plus a paging object, times as {dateTime, timeZone}.
 const row = (e, part = "") => $(`.row[data-id="${e.uri}"] ${part}`.trim());
 const argAfter = (argv, flag) => argv[argv.indexOf(flag) + 1];
+const toasts = () => {
+  const f = root("toasts.jsonl");
+  return fs.existsSync(f) ? fs.readFileSync(f, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)) : [];
+};
+const runLog = () => fs.readFileSync(root("data", "runs.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
 
 describe("calendar refresh", () => {
   before(async () => {
@@ -71,6 +77,30 @@ describe("calendar refresh", () => {
     // The list's refresh button runs it too; the next good refresh clears the error.
     scenario(calendar([e], ["https://teams.example/l/meetup-join/kept"]));
     await $("#refresh-button").click();
+    await expect($("#calendar-status")).toHaveText(/^Updated \d\d:\d\d$/);
+  });
+
+  it("signed out, the status line says how to sign in, the run log keeps why, and the third failure in a row notifies once", async () => {
+    // As Claude Code 2.1.336 answers with no credentials (seen by hand).
+    scenario({ exitCode: 1, result: { type: "result", subtype: "success", is_error: true, num_turns: 1, total_cost_usd: 0,
+      api_error: "no_credential", result: "Not logged in · Please run /login" } });
+    const fix = "Claude Code isn't signed in on Windows (signing in under WSL doesn't count). Run claude in a terminal and type /login, then Refresh calendar.";
+    const before = toasts().length;
+    for (let n = 1; n <= 2; n++) {
+      await refreshCalendar();
+      await expect($("#calendar-status")).toHaveText(fix);
+    }
+    expect(toasts().length).toBe(before);
+    expect(runLog().at(-1)).toMatchObject({ kind: "refresh", is_error: true, error: "Not logged in · Please run /login" });
+    await refreshCalendar();
+    await browser.waitUntil(() => toasts().length === before + 1, { timeout: 15000 });
+    expect(toasts().at(-1)).toMatchObject({ title: "Recapybara can't keep up with your calendar", body: fix });
+    await refreshCalendar();
+    await expect($("#calendar-status")).toHaveText(fix);
+    expect(toasts().length).toBe(before + 1);
+
+    scenario(calendar([], []));
+    await refreshCalendar();
     await expect($("#calendar-status")).toHaveText(/^Updated \d\d:\d\d$/);
   });
 

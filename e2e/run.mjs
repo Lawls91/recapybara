@@ -119,6 +119,8 @@ for (const spec of specs) {
   // An existing install: library chosen, so no first run; logon off, so the Run key is never touched. The first-run
   // specs start with no settings, as a new install does.
   if (!name.startsWith("first-run") && !docs) fs.writeFileSync(path.join(data, "settings.json"), JSON.stringify({ libraryPath: library, startAtLogon: false }));
+  // Back after 3 days away: the last good calendar refresh was then.
+  if (name === "backfill") fs.writeFileSync(path.join(data, "calendar-seen.json"), JSON.stringify(new Date(Date.now() - 3 * 86400e3).toISOString()));
   const scenario = path.join(root, "scenario.json");
   // Default: a valid minimal summary, so an import (which starts its summary) ends "Summary ready".
   fs.writeFileSync(scenario, JSON.stringify({ structuredOutput: { overview: "Synthetic summary." }, ...(docs && { version: "2.1.0 (Claude Code)" }) }));

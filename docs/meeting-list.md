@@ -88,9 +88,16 @@ ended**. Then:
 - Teams sends a size-limit notice or something else that isn't a transcript: **Capture failed** at once, with a
   notification.
 
-The schedule survives a restart. If the app wasn't running when a meeting ended, it catches up: a meeting that ended
-less than 2 hours ago gets an attempt as soon as the calendar finds it, then the rest of the schedule. Older ones you
-missed can be brought in with [Import from Teams](importing.md#import-from-teams).
+The schedule survives a restart. If a meeting ended while the app couldn't watch (it was closed, the laptop was asleep,
+or Claude Code was signed out), it catches up:
+
+- a meeting the calendar already had gets its attempt as soon as the app is back;
+- after more than 2 hours without a good refresh, the next good one also searches the calendar back to the last good
+  one (at most 7 days), and each meeting that ended in between gets an attempt;
+- a meeting that ended less than 2 hours ago then keeps the rest of its schedule; an older one gets that one attempt.
+
+If that catch-up search fails, the status line and a notification name the days it covered, to bring in with
+[Import from Teams](importing.md#import-from-teams). Meetings from more than 7 days before are left to it too.
 
 ![An Awaiting transcript card](images/awaiting-transcript.png)
 

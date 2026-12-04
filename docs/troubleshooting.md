@@ -6,7 +6,13 @@
 do, for example "Claude didn't search the calendar. Check the Microsoft 365 connector is connected in claude.ai, then
 Refresh calendar." Fix it, then press the Refresh calendar arrow. The list keeps the meetings it already had. If it
 says a calendar search page was too big, an event in the window (usually an invite with hundreds of attendees) made
-Claude Code's answer too long to pass on; refreshing again won't help until that event is out of the window.
+Claude Code's answer too long to pass on; refreshing again won't help until that event is out of the window. After
+three refreshes fail in a row (an hour and a half), a notification says so too, once.
+
+**"Claude Code isn't signed in."** Claude Code's sign-in has lapsed, or it never had one on this computer. Run `claude`
+in a terminal and type `/login`, then press Refresh calendar (or Try again on a meeting). On Windows the app uses
+Claude Code installed on Windows: being signed in under WSL doesn't count. Meetings that ended meanwhile are caught up
+on the next good refresh (see [The automatic fetch schedule](meeting-list.md#the-automatic-fetch-schedule)).
 
 **"Claude Code not found."** The app runs the first `claude.exe` (or `claude.cmd`) on your PATH. Install Claude Code
 or add it to PATH, then restart the app (or press Try again on the meeting).
@@ -40,6 +46,7 @@ Apart from your library, the app keeps its own files in `%APPDATA%\com.lawls91.r
 | `settings.json` | Your [settings](settings.md), including the excluded series. |
 | `runs.jsonl` | The run log (below). |
 | `deleted-events.json` | The calendar events of meetings you deleted, so they never come back. |
+| `calendar-seen.json` | When the last good calendar refresh started, so a later one catches up on what was missed. |
 | `update-result.txt` | Only briefly, after an update, to report a failed install. |
 
 ## The run log
@@ -48,11 +55,13 @@ Every Claude run the app makes adds one line to `runs.jsonl` in the data folder.
 it cost, never of what was said: it never holds the prompt, the transcript or Claude's reply. Each line has:
 
 - `at`: when it ran;
-- `kind`: `refresh` (the calendar), `search` and `read retry` (Import from Teams), `chat` (a meeting chat check),
-  `fetch` or `summary`;
+- `kind`: `refresh` (the calendar), `backfill` (its catch-up after a gap), `search` and `read retry` (Import from
+  Teams), `chat` (a meeting chat check), `fetch` or `summary`;
 - `model`, and `wall_ms`: how long the run took;
 - from Claude's result: `duration_ms`, `duration_api_ms`, `num_turns`, `usage` (token counts), `total_cost_usd` and
-  `is_error` (empty when the run gave no result).
+  `is_error` (empty when the run gave no result);
+- for a run that failed, `error`: why, in Claude Code's words (its error message, or what it printed as it failed,
+  such as "Not logged in · Please run /login"), at most 300 characters.
 
 The log is never trimmed.
 

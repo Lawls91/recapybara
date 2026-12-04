@@ -336,6 +336,61 @@ struct Inner {
     /// Events of deleted meetings, so neither the list nor the fetch brings them back, and the file keeping them.
     deleted: Vec<Deleted>,
     deleted_file: Option<PathBuf>,
+    /// When the last good refresh started with nothing before it missed (`backfill`), kept in `seen_file` across
+    /// restarts.
+    seen: Option<DateTime<Utc>>,
+    seen_file: Option<PathBuf>,
+    /// The catch-up a good refresh after a gap left for `take_backfill`.
+    backfill: Option<Backfill>,
+    /// Refreshes failed in a row, and the failure to raise once they reach `ALERT_AFTER`, until taken.
+    failed: u32,
+    alert: Option<String>,
+}
+
+/// The data folder's record of when the last good refresh missed nothing (`Calendar::load_seen`).
+pub const SEEN_FILE: &str = "calendar-seen.json";
+
+/// The notification's title when the calendar can't be refreshed or caught up.
+pub const ALERT_TITLE: &str = "Recapybara can't keep up with your calendar";
+
+/// After this many refreshes fail in a row (an hour and a half), the failure is raised as a notification, once.
+pub const ALERT_AFTER: u32 = 3;
+
+/// A good refresh more than `LOOK_BACK` after the last one (the app closed, the laptop asleep, its refreshes failing)
+/// leaves the meetings that ended in between to a catch-up search over that gap, at most this far back.
+pub const BACKFILL: Duration = Duration::days(7);
+
+/// A failed catch-up said, with its fix: Import from Teams over the days it covered.
+fn missed(b: Backfill) -> String {
+    let local = |t: DateTime<Utc>| t.with_timezone(&Local).format("%a %-d %b %H:%M");
+    format!("Meetings from {} to {} couldn't be caught up. Import them from Teams.", local(b.from), local(b.to))
+}
+
+impl Inner {
+    /// Nothing before `t` missed: kept in the file, best effort (a failure is logged; the next good refresh writes it).
+    fn see(&mut self, t: DateTime<Utc>) {
+        self.seen = Some(t);
+        let Some(file) = &self.seen_file else { return };
+        let written = fs::create_dir_all(file.parent().unwrap_or(file)).and_then(|()| crate::library::write_atomic(file, &serde_json::to_vec(&t)?));
+        if let Err(e) = written {
+            eprintln!("calendar: {} not written: {e}", file.display());
+        }
+    }
+}
+
+/// The catch-up search a good refresh after a gap leaves: `from` to `to`, the refresh's own window starting at `to`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Backfill {
+    pub from: DateTime<Utc>,
+    pub to: DateTime<Utc>,
+    refreshed: DateTime<Utc>,
+}
+
+/// The gap a good refresh at `now` leaves after the last one that missed nothing (`seen`), if more than its own
+/// 2 hours look back: from `seen`, at most `BACKFILL` ago, to where its own window starts.
+pub fn gap(seen: Option<DateTime<Utc>>, now: DateTime<Utc>) -> Option<Backfill> {
+    let to = now - LOOK_BACK;
+    seen.filter(|s| *s < to).map(|s| Backfill { from: s.max(now - BACKFILL), to, refreshed: now })
 }
 
 /// A deleted meeting's event, kept for good: Import from Teams can search any past range.
@@ -354,8 +409,8 @@ pub struct Calendar(Mutex<Inner>);
 /// A failed run, with its fix.
 fn run_failure(e: &io::Error) -> String {
     eprintln!("calendar refresh: {e}");
-    if e.kind() == io::ErrorKind::NotFound {
-        "Claude Code not found. Install it or add it to PATH, then Refresh calendar.".into()
+    if e.kind() == io::ErrorKind::NotFound || crate::claude::is_signed_out(e) {
+        crate::claude::failure(e, "Refresh calendar")
     } else {
         "Claude Code couldn't refresh the calendar. Check you're signed in (run claude once), then Refresh calendar.".into()
     }
@@ -499,12 +554,62 @@ impl Calendar {
                     i.status.unreadable = found.unreadable.len();
                     i.status.updated = Some(now);
                     i.status.failure = None;
+                    i.failed = 0;
+                    i.backfill = gap(i.seen, now);
+                    if i.backfill.is_none() {
+                        i.see(now);
+                    }
                 }
-                Err(e) => i.status.failure = Some(e),
+                Err(e) => {
+                    i.failed += 1;
+                    if i.failed == ALERT_AFTER {
+                        i.alert = Some(e.clone());
+                    }
+                    i.status.failure = Some(e);
+                }
             }
         }
         changed();
         true
+    }
+
+    /// At start: when the last good refresh missed nothing, kept in `file`.
+    pub fn load_seen(&self, file: PathBuf) {
+        let seen = fs::read(&file).ok().and_then(|b| serde_json::from_slice::<DateTime<Utc>>(&b).ok());
+        let mut i = self.0.lock().unwrap();
+        (i.seen, i.seen_file) = (seen, Some(file));
+    }
+
+    /// The catch-up the last good refresh left (`gap`), taken once: its search is the caller's (`search`), then
+    /// `backfilled` with what it found.
+    pub fn take_backfill(&self) -> Option<Backfill> {
+        self.0.lock().unwrap().backfill.take()
+    }
+
+    /// A catch-up's outcome: its events join the cache, so the next fetch gives each that has no folder its attempt.
+    /// Either way the gap counts as seen: a failed one says so, with its fix, rather than searching again every refresh.
+    pub fn backfilled(&self, b: Backfill, found: Result<Vec<Event>, String>) {
+        let mut i = self.0.lock().unwrap();
+        match found {
+            Ok(events) => {
+                for e in events {
+                    if !i.events.iter().any(|x| x.id == e.id) {
+                        i.events.push(e);
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("calendar: the catch-up failed: {e}");
+                let why = missed(b);
+                (i.status.failure, i.alert) = (Some(why.clone()), Some(why));
+            }
+        }
+        i.see(b.refreshed);
+    }
+
+    /// The failure to raise as a notification, once: `ALERT_AFTER` refreshes failed in a row, or a catch-up did.
+    pub fn take_alert(&self) -> Option<String> {
+        self.0.lock().unwrap().alert.take()
     }
 
     /// The scheduler's look at the clock: a refresh at the first tick, then once `EVERY` has passed since the last
@@ -811,6 +916,91 @@ mod tests {
         much_later.load_deleted(file.clone());
         assert!(much_later.deleted("SYNTH-EVENT-3"), "a restart days later still knows it");
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_gap_runs_from_the_last_good_refresh_to_where_the_2_hour_look_back_starts_at_most_7_days() {
+        assert_eq!(gap(None, now()), None, "the first refresh ever has nothing to catch up");
+        assert_eq!(gap(Some(now() - Duration::minutes(30)), now()), None);
+        assert_eq!(gap(Some(now() - LOOK_BACK), now()), None, "the look back reaches it");
+        let b = gap(Some(now() - Duration::hours(5)), now()).unwrap();
+        assert_eq!((b.from, b.to), (now() - Duration::hours(5), now() - LOOK_BACK));
+        let b = gap(Some(now() - Duration::days(20)), now()).unwrap();
+        assert_eq!((b.from, b.to), (now() - BACKFILL, now() - LOOK_BACK), "a long absence catches up its last 7 days");
+    }
+
+    #[test]
+    fn a_good_refresh_after_a_gap_and_a_restart_leaves_one_catch_up_whose_events_join_the_cache() {
+        let dir = std::env::temp_dir().join(format!("mc-seen-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let file = dir.join(SEEN_FILE);
+        let cal = Calendar::default();
+        cal.load_seen(file.clone());
+        cal.refresh(now(), good(all_teams()), || {});
+        let later = now() + Duration::minutes(30);
+        cal.refresh(later, good(all_teams()), || {});
+        assert_eq!(cal.take_backfill(), None, "30 minutes on, the look back covers it");
+
+        // A restart 3 days on, its refreshes failing at first (signed out): none leaves a catch-up.
+        let back = later + Duration::days(3);
+        let cal = Calendar::default();
+        cal.load_seen(file.clone());
+        cal.refresh(back - Duration::hours(1), |_| Err(io::Error::other("claude exited with exit code: 1")), || {});
+        assert_eq!(cal.take_backfill(), None);
+        cal.refresh(back, good(all_teams()), || {});
+        let b = cal.take_backfill().expect("the gap since the last good refresh before the restart");
+        assert_eq!((b.from, b.to), (later, back - LOOK_BACK));
+        assert_eq!(cal.take_backfill(), None, "taken once");
+
+        let missed = Event { uri: "calendar:///events/SYNTH-MISSED".into(), id: "SYNTH-MISSED".into(), subject: "Missed".into(),
+            start: later + Duration::days(1), end: later + Duration::days(1) + Duration::minutes(30), organiser: None, attendees: vec![],
+            join_url: "https://teams.example/l/meetup-join/missed".into(), meeting_transcript_url: Some("meeting-transcript:///events/U1lOVEgtTQ".into()) };
+        cal.backfilled(b, Ok(vec![missed.clone()]));
+        assert!(cal.events().contains(&missed), "the next fetch gives it its attempt");
+        assert_eq!(cal.status().failure, None);
+        assert_eq!(serde_json::from_slice::<DateTime<Utc>>(&fs::read(&file).unwrap()).unwrap(), back, "seen up to that refresh");
+        cal.refresh(back + Duration::minutes(30), good(all_teams()), || {});
+        assert_eq!(cal.take_backfill(), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_catch_up_says_which_days_to_import_raises_it_once_and_isnt_searched_again() {
+        let cal = Calendar::default();
+        let seen = now() - Duration::days(2);
+        cal.load_seen(std::env::temp_dir().join(format!("mc-seen-failed-{}", std::process::id())).join(SEEN_FILE));
+        cal.backfilled(Backfill { from: seen, to: seen, refreshed: seen }, Ok(vec![]));
+        cal.refresh(now(), good(all_teams()), || {});
+        let b = cal.take_backfill().unwrap();
+        cal.backfilled(b, Err(STOPPED.into()));
+        let why = cal.status().failure.unwrap();
+        assert!(why.starts_with("Meetings from ") && why.ends_with(" couldn't be caught up. Import them from Teams."), "{why}");
+        assert_eq!(cal.take_alert(), Some(why));
+        assert_eq!(cal.take_alert(), None);
+        cal.refresh(now() + Duration::minutes(30), good(all_teams()), || {});
+        assert_eq!(cal.take_backfill(), None, "the gap counts as seen: no search every refresh");
+        assert_eq!(cal.status().failure, None);
+    }
+
+    #[test]
+    fn the_third_refresh_failing_in_a_row_raises_its_failure_once_and_a_good_one_starts_the_count_again() {
+        let cal = Calendar::default();
+        let fail = |c: &Calendar, m: i64| c.refresh(now() + Duration::minutes(m), |_| Err(io::Error::other("claude exited with exit code: 1")), || {});
+        for m in [0, 30] {
+            fail(&cal, m);
+            assert_eq!(cal.take_alert(), None);
+        }
+        fail(&cal, 60);
+        assert_eq!(cal.take_alert(), cal.status().failure, "the third in a row, with its fix");
+        fail(&cal, 90);
+        assert_eq!(cal.take_alert(), None, "once a streak");
+        cal.refresh(now() + Duration::minutes(120), good(all_teams()), || {});
+        for m in [150, 180] {
+            fail(&cal, m);
+        }
+        assert_eq!(cal.take_alert(), None);
+        fail(&cal, 210);
+        assert!(cal.take_alert().is_some(), "a new streak");
     }
 
     #[test]

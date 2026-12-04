@@ -213,7 +213,9 @@ time.
 ## How the app uses Claude
 
 Every run is a headless `claude` with the parent's `ANTHROPIC_API_KEY` stripped, so it uses the user's claude.ai
-login. A run is stopped after 10 minutes and `claude --version` after 30 seconds. Connector answers are read from a
+login. A run is stopped after 10 minutes and `claude --version` after 30 seconds. A run Claude Code refuses for want
+of a sign-in (`api_error` `no_credential`, `api_error_status` 401, or an error result naming `/login`) fails as signed
+out, said with its fix; a failed run's reason goes in `runs.jsonl` as `error`. Connector answers are read from a
 capture hook (per-run `--settings`, PostToolUse and PostToolUseFailure), never from the model's retelling: Git Bash
 writes each raw payload to its own file under `runs\hooks-<pid>-<n>\`, which the app reads and deletes when the run
 ends.
@@ -222,7 +224,10 @@ ends.
   follows the captured search pages, keeps events with `onlineMeeting.joinUrl` from 2 hours ago to the end of the
   next working day, and lists cached events in the prompt so unchanged ones aren't read again. Events not read, or
   whose read failed, get one follow-up run. Only UTC times or times with an offset convert. The cache is in memory
-  only. A search page Claude Code still saves to a file as too big fails the refresh with its own message.
+  only, but when the last good refresh started is kept (`calendar-seen.json`): a good refresh more than 2 hours after
+  it leaves a catch-up search (kind `backfill`, Import from Teams' one search per day) from then, at most 7 days back,
+  whose events join the cache. The fetch gives every ended cached event with no folder an attempt. A search page
+  Claude Code still saves to a file as too big fails the refresh with its own message.
 - **Fetch** (haiku, `MAX_MCP_OUTPUT_TOKENS=200000`): only a captured `read_resource` of exactly the event's
   `meetingTranscriptUrl` counts. The capture must be `{meeting, transcripts[]}`; transcripts created from 30 minutes
   before the start to the end are kept, each must be VTT with a cue. Several parts are saved as

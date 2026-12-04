@@ -494,9 +494,10 @@ fn verdict(m: &Meeting, now: DateTime<Utc>, run: &mut impl FnMut(&ClaudeRun) -> 
             Ok(o) => judge(&o.captured, &url, start, end, early),
             Err(e) => {
                 eprintln!("fetch: claude run failed: {e}");
-                Attempt::Missed(match e.kind() {
-                    io::ErrorKind::NotFound => crate::claude::failure(&e, "Try again"),
-                    _ => format!("Claude couldn't run: {}", crate::claude::failure(&e, "Try again")),
+                Attempt::Missed(if e.kind() == io::ErrorKind::NotFound || crate::claude::is_signed_out(&e) {
+                    crate::claude::failure(&e, "Try again")
+                } else {
+                    format!("Claude couldn't run: {}", crate::claude::failure(&e, "Try again"))
                 })
             }
         }
@@ -570,8 +571,9 @@ fn due(m: &Meeting, now: DateTime<Utc>) -> bool {
     matches!(m.state, State::AwaitingTranscript | State::Scheduled) && m.next_attempt.is_some_and(|t| t <= now)
 }
 
-/// The scheduler's fetch look at the clock. Each cached event that has ended within the catch-up window
-/// and has no folder gets one ("awaiting transcript", due now). Then every awaiting meeting whose next attempt is
+/// The scheduler's fetch look at the clock. Each cached event that has ended and has no folder gets one ("awaiting
+/// transcript", due now): the cache holds only what the refresh's window and a catch-up (calendar::Backfill) found,
+/// so one that ended while the laptop slept, or the app was closed, still gets its attempt. Then every awaiting meeting whose next attempt is
 /// due gets one attempt, one at a time. A skipped meeting, or one whose join URL `excluded()` names, never gets
 /// either; the exclusions are read again after each run, so one made during it still holds. A meeting another
 /// fetch has (`claim`) is left to it, and each is checked again once taken. One `held` (its call live, chat::Chats::in_call)
@@ -602,7 +604,7 @@ pub fn tick(
     }
     let known = |list: &[library::Listed], e: &Event| list.iter().any(|l| l.meeting.event_id.as_deref() == Some(e.id.as_str()));
     let (before, skip) = (library::list(lib), excluded());
-    for e in events.iter().filter(|e| catches_up(e.end, now) && !skip.contains(&e.join_url) && !known(&before, e)) {
+    for e in events.iter().filter(|e| e.end <= now && !skip.contains(&e.join_url) && !known(&before, e)) {
         // Checked again once taken: an import may have given it a folder meanwhile.
         let Some(_one) = claim(lib, &e.id).filter(|_| !known(&library::list(lib), e)) else { continue };
         match library::create(lib, &folder_for(e, now)) {
@@ -1170,20 +1172,28 @@ mod tests {
     }
 
     #[test]
-    fn an_event_that_ended_130_minutes_before_start_gets_no_catch_up_and_one_that_ended_100_minutes_before_does() {
+    fn every_ended_cached_event_with_no_folder_gets_an_attempt_however_long_ago_it_ended_and_an_upcoming_one_none() {
         let lib = temp("catchup");
         let now = t("2026-11-05T14:00:00Z");
-        let old = event(1, now - Duration::minutes(180), now - Duration::minutes(130));
+        // Two days ago: in the cache only through a catch-up (calendar::Backfill), after the laptop slept or the app was closed.
+        let old = event(1, now - Duration::hours(49), now - Duration::hours(48));
         let recent = event(2, now - Duration::minutes(150), now - Duration::minutes(100));
+        let upcoming = event(3, now + Duration::minutes(10), now + Duration::minutes(40));
         let (log, minute) = (RefCell::new(vec![]), RefCell::new(0));
         let ids = RefCell::new(vec![]);
-        tick(&lib, &[old, recent.clone()], Vec::new, now, runner(&log, &minute, |_| blocks(&body(&[]))), none, free, |id, _| ids.borrow_mut().push(id.to_string()));
-        assert_eq!(log.borrow().iter().map(|x| x.1).collect::<Vec<_>>(), [2]);
-        let m = only(&lib);
-        assert_eq!(m.event_id.as_deref(), Some("SYNTH-2"));
+        tick(&lib, &[old, recent.clone(), upcoming], Vec::new, now, runner(&log, &minute, |_| blocks(&body(&[]))), none, free, |id, _| ids.borrow_mut().push(id.to_string()));
+        let mut ran: Vec<_> = log.borrow().iter().map(|x| x.1).collect();
+        ran.sort();
+        assert_eq!(ran, [1, 2], "the upcoming one waits for its end");
+        let by = |id: &str| library::list(&lib).into_iter().find(|l| l.meeting.event_id.as_deref() == Some(id)).map(|l| l.meeting);
+        // Its slots all passed, so its one attempt is its last.
+        let m = by("SYNTH-1").unwrap();
+        assert_eq!((m.state, m.attempts, m.next_attempt), (State::NoTranscript, 1, None));
         // The remaining schedule continues from the event's end: +120 is next.
+        let m = by("SYNTH-2").unwrap();
         assert_eq!(m.next_attempt.map(DateTime::<Utc>::from), Some(recent.end + Duration::minutes(120)));
-        assert_eq!(ids.borrow().len(), 3, "created, taken, then attempted");
+        assert!(by("SYNTH-3").is_none());
+        assert_eq!(ids.borrow().len(), 6, "each created, taken, then attempted");
     }
 
     #[test]
