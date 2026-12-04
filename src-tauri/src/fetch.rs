@@ -572,8 +572,8 @@ fn due(m: &Meeting, now: DateTime<Utc>) -> bool {
 }
 
 /// The scheduler's fetch look at the clock. Each cached event that has ended and has no folder gets one ("awaiting
-/// transcript", due now): the cache holds only what the refresh's window and a catch-up (calendar::Backfill) found,
-/// so one that ended while the laptop slept, or the app was closed, still gets its attempt. Then every awaiting meeting whose next attempt is
+/// transcript", due now; make_folders): the cache holds only what the refresh's window found, so one that ended while
+/// the laptop slept still gets its attempt. Then every awaiting meeting whose next attempt is
 /// due gets one attempt, one at a time. A skipped meeting, or one whose join URL `excluded()` names, never gets
 /// either; the exclusions are read again after each run, so one made during it still holds. A meeting another
 /// fetch has (`claim`) is left to it, and each is checked again once taken. One `held` (its call live, chat::Chats::in_call)
@@ -602,16 +602,8 @@ pub fn tick(
             }
         }
     }
-    let known = |list: &[library::Listed], e: &Event| list.iter().any(|l| l.meeting.event_id.as_deref() == Some(e.id.as_str()));
-    let (before, skip) = (library::list(lib), excluded());
-    for e in events.iter().filter(|e| e.end <= now && !skip.contains(&e.join_url) && !known(&before, e)) {
-        // Checked again once taken: an import may have given it a folder meanwhile.
-        let Some(_one) = claim(lib, &e.id).filter(|_| !known(&library::list(lib), e)) else { continue };
-        match library::create(lib, &folder_for(e, now)) {
-            Ok(id) => changed(&id, None),
-            Err(err) => eprintln!("fetch: no folder for {}: {err}", e.subject),
-        }
-    }
+    let skip = excluded();
+    make_folders(lib, events, &skip, now, |id| changed(id, None));
     let mut done = vec![];
     let listed = library::list(lib).into_iter().filter(|l| due(&l.meeting, now) && !held(&l.meeting) && !library::excluded(&l.meeting, &skip));
     for l in listed {
@@ -635,6 +627,27 @@ pub fn tick(
         }
     }
     done
+}
+
+/// A folder ("awaiting transcript", due now) for each of `events` that has ended, has no folder yet and whose
+/// series isn't excluded (`skip`), each made under the event's claim; `made` gets each folder id. Returns how many
+/// couldn't be made. The fetch tick's first step, and a catch-up's (calendar::Backfill) before its gap counts as seen.
+pub fn make_folders(lib: &Path, events: &[Event], skip: &[String], now: DateTime<Utc>, mut made: impl FnMut(&str)) -> usize {
+    let known = |list: &[library::Listed], e: &Event| list.iter().any(|l| l.meeting.event_id.as_deref() == Some(e.id.as_str()));
+    let before = library::list(lib);
+    let mut failed = 0;
+    for e in events.iter().filter(|e| e.end <= now && !skip.contains(&e.join_url) && !known(&before, e)) {
+        // Checked again once taken: an import may have given it a folder meanwhile.
+        let Some(_one) = claim(lib, &e.id).filter(|_| !known(&library::list(lib), e)) else { continue };
+        match library::create(lib, &folder_for(e, now)) {
+            Ok(id) => made(&id),
+            Err(err) => {
+                eprintln!("fetch: no folder for {}: {err}", e.subject);
+                failed += 1;
+            }
+        }
+    }
+    failed
 }
 
 /// Try again on a No transcript, Didn't happen, Not transcribed, Not reachable or Capture failed meeting: one attempt now, through the scheduler's own

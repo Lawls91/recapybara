@@ -360,10 +360,20 @@ pub const ALERT_AFTER: u32 = 3;
 /// leaves the meetings that ended in between to a catch-up search over that gap, at most this far back.
 pub const BACKFILL: Duration = Duration::days(7);
 
+/// The span a catch-up covered, in local time.
+fn span(b: Backfill) -> String {
+    let local = |t: DateTime<Utc>| t.with_timezone(&Local).format("%a %-d %b %H:%M");
+    format!("from {} to {}", local(b.from), local(b.to))
+}
+
 /// A failed catch-up said, with its fix: Import from Teams over the days it covered.
 fn missed(b: Backfill) -> String {
-    let local = |t: DateTime<Utc>| t.with_timezone(&Local).format("%a %-d %b %H:%M");
-    format!("Meetings from {} to {} couldn't be caught up. Import them from Teams.", local(b.from), local(b.to))
+    format!("Meetings {} couldn't be caught up. Import them from Teams.", span(b))
+}
+
+/// A catch-up that left `n` events out (unreadable, or no folder made), with its fix.
+fn left_out(b: Backfill, n: usize) -> String {
+    format!("{n} {} {} couldn't be caught up. Import them from Teams.", if n == 1 { "event" } else { "events" }, span(b))
 }
 
 impl Inner {
@@ -586,23 +596,21 @@ impl Calendar {
         self.0.lock().unwrap().backfill.take()
     }
 
-    /// A catch-up's outcome: its events join the cache, so the next fetch gives each that has no folder its attempt.
-    /// Either way the gap counts as seen: a failed one says so, with its fix, rather than searching again every refresh.
-    pub fn backfilled(&self, b: Backfill, found: Result<Vec<Event>, String>) {
+    /// A catch-up's outcome, once the meetings it found have their folders (fetch::make_folders): how many it left
+    /// out (events it couldn't read, folders it couldn't make), or why it failed. Either way the gap counts as seen:
+    /// what it missed is said, with its fix, rather than searched again every refresh.
+    pub fn backfilled(&self, b: Backfill, outcome: Result<usize, String>) {
         let mut i = self.0.lock().unwrap();
-        match found {
-            Ok(events) => {
-                for e in events {
-                    if !i.events.iter().any(|x| x.id == e.id) {
-                        i.events.push(e);
-                    }
-                }
-            }
+        let why = match outcome {
+            Ok(0) => None,
+            Ok(n) => Some(left_out(b, n)),
             Err(e) => {
                 eprintln!("calendar: the catch-up failed: {e}");
-                let why = missed(b);
-                (i.status.failure, i.alert) = (Some(why.clone()), Some(why));
+                Some(missed(b))
             }
+        };
+        if let Some(why) = why {
+            (i.status.failure, i.alert) = (Some(why.clone()), Some(why));
         }
         i.see(b.refreshed);
     }
@@ -930,7 +938,7 @@ mod tests {
     }
 
     #[test]
-    fn a_good_refresh_after_a_gap_and_a_restart_leaves_one_catch_up_whose_events_join_the_cache() {
+    fn a_good_refresh_after_a_gap_and_a_restart_leaves_one_catch_up_and_the_gap_counts_as_seen_once_it_is_done() {
         let dir = std::env::temp_dir().join(format!("mc-seen-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let file = dir.join(SEEN_FILE);
@@ -952,12 +960,11 @@ mod tests {
         assert_eq!((b.from, b.to), (later, back - LOOK_BACK));
         assert_eq!(cal.take_backfill(), None, "taken once");
 
-        let missed = Event { uri: "calendar:///events/SYNTH-MISSED".into(), id: "SYNTH-MISSED".into(), subject: "Missed".into(),
-            start: later + Duration::days(1), end: later + Duration::days(1) + Duration::minutes(30), organiser: None, attendees: vec![],
-            join_url: "https://teams.example/l/meetup-join/missed".into(), meeting_transcript_url: Some("meeting-transcript:///events/U1lOVEgtTQ".into()) };
-        cal.backfilled(b, Ok(vec![missed.clone()]));
-        assert!(cal.events().contains(&missed), "the next fetch gives it its attempt");
+        // Not seen until the catch-up has made its folders (fetch::make_folders): a restart now catches up again.
+        assert_eq!(gap(Some(serde_json::from_slice::<DateTime<Utc>>(&fs::read(&file).unwrap()).unwrap()), back), Some(b));
+        cal.backfilled(b, Ok(0));
         assert_eq!(cal.status().failure, None);
+        assert_eq!(cal.take_alert(), None);
         assert_eq!(serde_json::from_slice::<DateTime<Utc>>(&fs::read(&file).unwrap()).unwrap(), back, "seen up to that refresh");
         cal.refresh(back + Duration::minutes(30), good(all_teams()), || {});
         assert_eq!(cal.take_backfill(), None);
@@ -969,7 +976,7 @@ mod tests {
         let cal = Calendar::default();
         let seen = now() - Duration::days(2);
         cal.load_seen(std::env::temp_dir().join(format!("mc-seen-failed-{}", std::process::id())).join(SEEN_FILE));
-        cal.backfilled(Backfill { from: seen, to: seen, refreshed: seen }, Ok(vec![]));
+        cal.backfilled(Backfill { from: seen, to: seen, refreshed: seen }, Ok(0));
         cal.refresh(now(), good(all_teams()), || {});
         let b = cal.take_backfill().unwrap();
         cal.backfilled(b, Err(STOPPED.into()));
@@ -977,6 +984,13 @@ mod tests {
         assert!(why.starts_with("Meetings from ") && why.ends_with(" couldn't be caught up. Import them from Teams."), "{why}");
         assert_eq!(cal.take_alert(), Some(why));
         assert_eq!(cal.take_alert(), None);
+        // One that left events out (unreadable, or no folder made) says how many, the same way.
+        cal.backfilled(b, Ok(2));
+        let why = cal.status().failure.unwrap();
+        assert!(why.starts_with("2 events from ") && why.ends_with(" couldn't be caught up. Import them from Teams."), "{why}");
+        assert_eq!(cal.take_alert(), Some(why));
+        cal.backfilled(b, Ok(1));
+        assert!(cal.status().failure.unwrap().starts_with("1 event from "));
         cal.refresh(now() + Duration::minutes(30), good(all_teams()), || {});
         assert_eq!(cal.take_backfill(), None, "the gap counts as seen: no search every refresh");
         assert_eq!(cal.status().failure, None);

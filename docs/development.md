@@ -225,8 +225,9 @@ ends.
   next working day, and lists cached events in the prompt so unchanged ones aren't read again. Events not read, or
   whose read failed, get one follow-up run. Only UTC times or times with an offset convert. The cache is in memory
   only, but when the last good refresh started is kept (`calendar-seen.json`): a good refresh more than 2 hours after
-  it leaves a catch-up search (kind `backfill`, Import from Teams' one search per day) from then, at most 7 days back,
-  whose events join the cache. The fetch gives every ended cached event with no folder an attempt. A search page
+  it leaves a catch-up search (kind `backfill`, Import from Teams' one search per day) from then, at most 7 days back;
+  each meeting that ended in it gets its folder before the gap counts as seen, and events it couldn't read are said
+  with the days to import. The fetch gives every ended cached event with no folder an attempt. A search page
   Claude Code still saves to a file as too big fails the refresh with its own message.
 - **Fetch** (haiku, `MAX_MCP_OUTPUT_TOKENS=200000`): only a captured `read_resource` of exactly the event's
   `meetingTranscriptUrl` counts. The capture must be `{meeting, transcripts[]}`; transcripts created from 30 minutes

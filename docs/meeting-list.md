@@ -96,7 +96,8 @@ or Claude Code was signed out), it catches up:
   one (at most 7 days), and each meeting that ended in between gets an attempt;
 - a meeting that ended less than 2 hours ago then keeps the rest of its schedule; an older one gets that one attempt.
 
-If that catch-up search fails, the status line and a notification name the days it covered, to bring in with
+If that catch-up search fails, or can't read some of the events it finds, the status line and a notification name
+the days it covered, to bring in with
 [Import from Teams](importing.md#import-from-teams). Meetings from more than 7 days before are left to it too.
 
 ![An Awaiting transcript card](images/awaiting-transcript.png)

@@ -452,15 +452,35 @@ fn refresh_calendar_now(app: &AppHandle, scheduled: bool) {
         state.calendar.refresh(now, run, changed);
     }
     if let Some(b) = state.calendar.take_backfill() {
-        let found = calendar::search(b.from, b.to, |r| run(&claude::ClaudeRun { kind: "backfill", ..r.clone() })).map(|(events, _)| events);
-        state.calendar.backfilled(b, found);
+        catch_up(app, b, |r| run(&claude::ClaudeRun { kind: "backfill", ..r.clone() }));
         changed();
     }
     if let Some(why) = state.calendar.take_alert() {
         let click_app = app.clone();
-        platform::toast(calendar::ALERT_TITLE, &why, move || show_main(&click_app));
+        platform::toast(calendar::ALERT_TITLE, &why, move || {
+            let handle = click_app.clone();
+            let _ = click_app.run_on_main_thread(move || show_main(&handle));
+        });
     }
     find_adhoc_calls(app);
+}
+
+/// A good refresh's catch-up over the gap before it (calendar::Backfill): one search per day, then a folder for each
+/// meeting that ended in it, made before the gap counts as seen, so a later refresh or a restart can't lose one. Its
+/// deleted meetings stay deleted. With the library unreadable, nothing is made or marked seen: the next good refresh
+/// catches up again.
+fn catch_up(app: &AppHandle, b: calendar::Backfill, run: impl Fn(&claude::ClaudeRun) -> std::io::Result<claude::Output> + Sync) {
+    let state = app.state::<AppState>();
+    let found = calendar::search(b.from, b.to, run);
+    let Ok(lib) = library_path(app) else { return };
+    let excluded = state.settings.lock().unwrap().excluded();
+    let outcome = found.map(|(events, unreadable)| {
+        let events: Vec<_> = events.into_iter().filter(|e| !state.calendar.deleted(&e.id)).collect();
+        unreadable + fetch::make_folders(&lib, &events, &excluded, chrono::Utc::now(), |id| {
+            let _ = app.emit("meeting-changed", id);
+        })
+    });
+    state.calendar.backfilled(b, outcome);
 }
 
 /// After a refresh that listed the chats: each transcribed call in a meeting chat that no meeting owns gets an
